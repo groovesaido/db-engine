@@ -68,7 +68,7 @@ impl<'a, P: Pager> BTree<'a, P> {
                     //persist the data
                     self.pager.write_page(self.root, &page)
                 } else {
-                    todo!("splitting")
+                    return Err(Error::PageFull);
                 }
             }
         }
