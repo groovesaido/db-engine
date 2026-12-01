@@ -1,13 +1,17 @@
-use std::collections::binary_heap::Iter;
-use std::mem::zeroed;
 pub mod nodeheader;
 use crate::btree::nodeheader::*;
 use crate::error::*;
-use crate::pager::metapage::MetaPage;
 use crate::pager::*;
 pub struct BTree<'a, P: Pager> {
     pager: &'a mut P,
     root: PageNo,
+}
+
+pub struct Iter<'t, 'a, P: Pager> {
+    tree: &'t mut BTree<'a, P>,
+    page: Page,
+    num_cell: usize,
+    next: usize,
 }
 
 impl<'a, P: Pager> BTree<'a, P> {
@@ -46,21 +50,156 @@ impl<'a, P: Pager> BTree<'a, P> {
         self.root
     }
 
-    //insert into btree
+    /// insert into btree
     pub fn insert(&mut self, key: i64, payload: &[u8]) -> Result<()> {
         //1.Read root page
-        let mut page = self.pager.read_page(self.root)?;
+        let mut page = self.pager.read_page(self.root)?.to_owned();
 
         //2.header
-        let mut header = NodeHeader::read_from(page.as_slice())?;
+        let header = NodeHeader::read_from(page.as_slice())?;
+        let n = header.num_cells as usize;
 
         //3.binary search
-        todo!()
+        let search_result = search(&page, key, n);
+        match search_result {
+            Ok(_) => Err(Error::DuplicateKey(key)),
+            Err(idx) => {
+                if leaf_insert(&mut page, idx, key, payload)? {
+                    //persist the data
+                    self.pager.write_page(self.root, &page)
+                } else {
+                    todo!("splitting")
+                }
+            }
+        }
     }
+    ///Get a payload from a key
     pub fn get(&mut self, key: i64) -> Result<Option<Vec<u8>>> {
-        todo!()
+        //1.read root page
+        let page = self.pager.read_page(self.root)?;
+        let buf = page.as_slice();
+        //2. binary search
+        let n = NodeHeader::read_from(page.as_slice())?.num_cells as usize;
+        let search_result = search(&page, key, n);
+        match search_result {
+            Err(_) => Ok(None),
+            Ok(idx) => {
+                let offset = slot(&page, idx);
+                let payload_length =
+                    u16::from_le_bytes(buf[offset + 8..offset + 10].try_into().unwrap()) as usize;
+                let start = offset + 10;
+                if start > buf.len() {
+                    return Err(Error::Corrupt("cell out of bound".to_string()));
+                }
+                if start + payload_length > buf.len() {
+                    return Err(Error::Corrupt("cell out of bound".to_string()));
+                }
+                let payload = &buf[start..start + payload_length];
+                return Ok(Some(payload.to_vec()));
+            }
+        }
     }
-    pub fn iter(&mut self) -> Result<Iter<'_, P>> {
-        todo!()
+    ///Iterate through each key
+    pub fn iter(&mut self) -> Result<Iter<'_, 'a, P>> {
+        let root = self.root;
+        let page = self.pager.read_page(root)?.to_owned();
+        let h = NodeHeader::read_from(page.as_slice())?;
+        Ok(Iter {
+            tree: self,
+            page,
+            num_cell: h.num_cells as usize,
+            next: 0,
+        })
     }
+}
+
+impl<'t, 'a, P: Pager> Iterator for Iter<'t, 'a, P> {
+    type Item = Result<(i64, Vec<u8>)>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.num_cell {
+            return None;
+        }
+        let i = self.next;
+        self.next += 1;
+        Some(read_cell(&self.page, i))
+    }
+}
+
+/*                                HELPER   METHODS            */
+fn slot(page: &Page, i: usize) -> usize {
+    //access pointer to key positin
+    let pointer = HEADER_SIZE + i * 2;
+    let page = page.as_slice();
+    u16::from_le_bytes([page[pointer], page[pointer + 1]]) as usize
+}
+
+fn key_at(page: &Page, i: usize) -> i64 {
+    let offset = slot(page, i);
+    let page = page.as_slice();
+    i64::from_le_bytes(page[offset..offset + 8].try_into().unwrap())
+}
+
+fn search(page: &Page, key: i64, n: usize) -> std::result::Result<usize, usize> {
+    //assign low idx o and high to n which represents number of slots
+    //if key is found return Ok(idx) else return Err(idx) .
+    //insertion to be placed at Err(idx) and KeyDuplicate error if key is found
+    let (mut low, mut high) = (0 as usize, n);
+    while low < high {
+        let mid = (high + low) / 2;
+        match key_at(page, mid).cmp(&key) {
+            std::cmp::Ordering::Equal => return Ok(mid),
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => high = mid,
+        }
+    }
+    Err(low)
+}
+fn leaf_insert(page: &mut Page, idx: usize, key: i64, payload: &[u8]) -> Result<bool> {
+    let buf = page.as_slice_mut();
+    let mut h = NodeHeader::read_from(&buf).unwrap();
+    let cell_size = 8 + 2 + payload.len();
+
+    //check for free space availability
+    if ((h.free_end - h.free_start) as usize) < (cell_size + 2) {
+        return Ok(false);
+    }
+    //available cell to store our data
+    let offset = h.free_end as usize - cell_size;
+    //8 bytes for key
+    buf[offset..offset + 8].copy_from_slice(&key.to_le_bytes());
+    //2 bytes for payload_lenght
+    buf[offset + 8..offset + 10].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+    //remaining for payload var
+    buf[offset + 10..offset + cell_size].copy_from_slice(&payload);
+
+    //shift slots right to accomodate the new slot at index idx
+    // slots pos from ins to end
+    let ins = HEADER_SIZE + idx * 2;
+    let end = HEADER_SIZE + h.num_cells as usize * 2;
+
+    buf.copy_within(ins..end, ins + 2);
+
+    //write the new slot(pointer to cell)
+    buf[ins..ins + 2].copy_from_slice(&(offset as u16).to_le_bytes());
+
+    //update the nodeheader
+    h.num_cells += 1;
+    h.free_start += 2;
+    h.free_end = offset as u16;
+    h.write_to(buf);
+    Ok(true)
+}
+
+fn read_cell(page: &Page, i: usize) -> Result<(i64, Vec<u8>)> {
+    let off = slot(page, i);
+    if off + 10 > page.as_slice().len() {
+        return Err(Error::Corrupt("cell out of bound".to_string()));
+    }
+    let key = i64::from_le_bytes(page.as_slice()[off..off + 8].try_into().unwrap());
+    let len = u16::from_le_bytes([page.as_slice()[off + 8], page.as_slice()[off + 9]]) as usize;
+    let end = off + 10 + len;
+    if end > page.as_slice().len() {
+        return Err(Error::Corrupt("cell out of bound".to_string()));
+    }
+    Ok((key, page.as_slice()[off + 10..end].to_vec()))
 }
