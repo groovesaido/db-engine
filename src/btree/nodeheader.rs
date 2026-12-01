@@ -15,7 +15,7 @@ pub struct NodeHeader {
 pub const HEADER_SIZE: usize = 11;
 
 impl NodeHeader {
-    ///Serilize Self to bytes using little-endian conversions
+    ///writes Self from buf
     pub fn write_to(&self, buf: &mut [u8]) {
         buf[0] = self.node_type as u8;
         buf[1..3].copy_from_slice(&self.num_cells.to_le_bytes());
@@ -24,7 +24,7 @@ impl NodeHeader {
         buf[7..11].copy_from_slice(&self.next_leaf.to_le_bytes());
     }
 
-    /// returns deserilized node header data
+    /// reads buf and returns Self
     pub fn read_from(buf: &[u8]) -> Result<Self> {
         let node_type = match buf[0] {
             0 => NodeType::Internal,

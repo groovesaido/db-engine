@@ -52,7 +52,7 @@ pub trait Pager {
     ///Read a page and return a Result<T,Err> where T is a reference to page and Err is catched errors.
     /// Input:PageNo
     fn read_page(&self, page_no: PageNo) -> Result<&Page>;
-    ///Write a page and return a Result<T,Err> where T is a reference to page and Err is catched errors
+    ///Write a page and return a Result<(),Err> where Err is catched errors
     /// Input: PageNo,an updated page reference
     fn write_page(&mut self, page_no: PageNo, page: &Page) -> Result<()>;
     ///Allocates a page by reusing a freed page or creating a new page returning a Result<T,Err> where T is PageNo and Err is captured errors
