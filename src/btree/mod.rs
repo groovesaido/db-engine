@@ -27,7 +27,7 @@ impl<'a, P: Pager> BTree<'a, P> {
             num_cells: 0,
             free_start: HEADER_SIZE as u16,
             free_end: PAGE_SIZE as u16,
-            next_leaf: 0,
+            right_sibling: 0,
         }
         .write_to(&mut buf.as_slice_mut());
         //persist the buf
@@ -68,7 +68,8 @@ impl<'a, P: Pager> BTree<'a, P> {
                     //persist the data
                     self.pager.write_page(self.root, &page)
                 } else {
-                    return Err(Error::PageFull);
+                    //splitting
+                    return self.split_root_leaf(&page, key, payload);
                 }
             }
         }
@@ -110,6 +111,33 @@ impl<'a, P: Pager> BTree<'a, P> {
             num_cell: h.num_cells as usize,
             next: 0,
         })
+    }
+    ///split root leaf into 2 leafs and and convert root to internal node
+    pub fn split_root_leaf(&mut self, page: &Page, key: i64, payload: &[u8]) -> Result<()> {
+        //store cells in vec
+        let mut cells = read_cells(page)?;
+        //pos for new entry return duplicate key if already in the vec
+        let Err(pos) = cells.binary_search_by_key(&key, |c| c.0) else {
+            return Err(Error::DuplicateKey(key));
+        };
+        // insert entry in pos
+        cells.insert(pos, (key, payload.to_vec()));
+        //split index for new leaves
+        let mid = split_index(&cells);
+        //allocate new pages id for leaves
+        let left_id = self.pager.allocate_page()?;
+        let right_id = self.pager.allocate_page()?;
+        //build new leaves pages
+        let left = build_leaf(&cells[..mid], right_id); //points to right_id
+        let right = build_leaf(&cells[mid..], 0); //points to 0(none)
+        //id for last entry in left page
+        let sep = cells[mid - 1].0;
+        let root = build_internal(&[(left_id, sep)], right_id);
+
+        //persist to disk children first, parent last
+        self.pager.write_page(left_id, &left)?;
+        self.pager.write_page(right_id, &right)?;
+        self.pager.write_page(self.root, &root)
     }
 }
 
@@ -202,4 +230,65 @@ fn read_cell(page: &Page, i: usize) -> Result<(i64, Vec<u8>)> {
         return Err(Error::Corrupt("cell out of bound".to_string()));
     }
     Ok((key, page.as_slice()[off + 10..end].to_vec()))
+}
+
+fn read_cells(page: &Page) -> Result<Vec<(i64, Vec<u8>)>> {
+    let n = NodeHeader::read_from(page.as_slice())?.num_cells as usize;
+    (0..n).map(|i| read_cell(page, i)).collect()
+}
+
+fn build_leaf(cells: &[(i64, Vec<u8>)], right_sibling: PageNo) -> Page {
+    let mut page = Page::zeroed();
+    let mut free_end = PAGE_SIZE;
+    for (i, (k, p)) in cells.iter().enumerate() {
+        let size = 10 + p.len();
+        free_end -= size;
+        page.as_slice_mut()[free_end..free_end + 8].copy_from_slice(&k.to_le_bytes());
+        page.as_slice_mut()[free_end + 8..free_end + 10]
+            .copy_from_slice(&(p.len() as u16).to_le_bytes());
+        page.as_slice_mut()[free_end + 10..size + free_end].copy_from_slice(p);
+        let s = HEADER_SIZE + i * 2;
+        page.as_slice_mut()[s..s + 2].copy_from_slice(&(free_end as u16).to_le_bytes());
+    }
+    debug_assert!(free_end >= HEADER_SIZE + cells.len() * 2);
+    NodeHeader {
+        node_type: NodeType::Leaf,
+        num_cells: cells.len() as u16,
+        free_start: ((HEADER_SIZE + cells.len() * 2) as u16),
+        free_end: free_end as u16,
+        right_sibling,
+    }
+    .write_to(page.as_slice_mut());
+    page
+}
+
+fn build_internal(entries: &[(u32, i64)], right_most: PageNo) -> Page {
+    let mut page = Page::zeroed();
+    let free_end = PAGE_SIZE as u16;
+    for (i, (child, key)) in entries.iter().enumerate() {
+        let off = HEADER_SIZE + i * 12;
+        page.as_slice_mut()[off..off + 4].copy_from_slice(&child.to_le_bytes());
+        page.as_slice_mut()[off + 4..off + 12].copy_from_slice(&key.to_le_bytes());
+    }
+    NodeHeader {
+        node_type: NodeType::Internal,
+        num_cells: entries.len() as u16,
+        free_start: (HEADER_SIZE + entries.len() * 12) as u16,
+        free_end,
+        right_sibling: right_most,
+    }
+    .write_to(page.as_slice_mut());
+    page
+}
+
+fn split_index(cells: &[(i64, Vec<u8>)]) -> usize {
+    let total: usize = cells.iter().map(|(_, p)| 12 + p.len()).sum();
+    let mut acc = 0;
+    for (i, (_, p)) in cells.iter().enumerate() {
+        acc += 12 + p.len();
+        if acc * 2 >= total {
+            return (i + 1).clamp(1, cells.len());
+        }
+    }
+    cells.len() - 1
 }

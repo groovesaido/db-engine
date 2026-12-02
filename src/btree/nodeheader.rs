@@ -10,18 +10,18 @@ pub struct NodeHeader {
     pub num_cells: u16,
     pub free_start: u16,
     pub free_end: u16,
-    pub next_leaf: u32,
+    pub right_sibling: u32,
 }
 pub const HEADER_SIZE: usize = 11;
 
 impl NodeHeader {
-    ///writes Self from buf
+    ///writes Self, node metadata from buf
     pub fn write_to(&self, buf: &mut [u8]) {
         buf[0] = self.node_type as u8;
         buf[1..3].copy_from_slice(&self.num_cells.to_le_bytes());
         buf[3..5].copy_from_slice(&self.free_start.to_le_bytes());
         buf[5..7].copy_from_slice(&self.free_end.to_le_bytes());
-        buf[7..11].copy_from_slice(&self.next_leaf.to_le_bytes());
+        buf[7..11].copy_from_slice(&self.right_sibling.to_le_bytes());
     }
 
     /// reads buf and returns Self
@@ -36,7 +36,7 @@ impl NodeHeader {
             num_cells: u16::from_le_bytes([buf[1], buf[2]]),
             free_start: u16::from_le_bytes([buf[3], buf[4]]),
             free_end: u16::from_le_bytes([buf[5], buf[6]]),
-            next_leaf: u32::from_le_bytes([buf[7], buf[8], buf[9], buf[10]]),
+            right_sibling: u32::from_le_bytes([buf[7], buf[8], buf[9], buf[10]]),
         })
     }
 }
