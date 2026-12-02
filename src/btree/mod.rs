@@ -233,3 +233,22 @@ fn build_leaf(cells: &[(i64, Vec<u8>)], right_sibling: PageNo) -> Page {
     .write_to(page.as_slice_mut());
     page
 }
+
+fn build_internal(entries: &[(u32, i64)], right_most: PageNo) -> Page {
+    let mut page = Page::zeroed();
+    let free_end = PAGE_SIZE as u16;
+    for (i, (child, key)) in entries.iter().enumerate() {
+        let off = HEADER_SIZE + i * 12;
+        page.as_slice_mut()[off..off + 4].copy_from_slice(&child.to_le_bytes());
+        page.as_slice_mut()[off + 4..off + 12].copy_from_slice(&key.to_le_bytes());
+    }
+    NodeHeader {
+        node_type: NodeType::Internal,
+        num_cells: entries.len() as u16,
+        free_start: (HEADER_SIZE + entries.len() * 12) as u16,
+        free_end,
+        right_sibling: right_most,
+    }
+    .write_to(page.as_slice_mut());
+    page
+}
