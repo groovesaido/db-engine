@@ -68,7 +68,8 @@ impl<'a, P: Pager> BTree<'a, P> {
                     //persist the data
                     self.pager.write_page(self.root, &page)
                 } else {
-                    return Err(Error::PageFull);
+                    //splitting
+                    return self.split_root_leaf(&page, key, payload);
                 }
             }
         }
@@ -110,6 +111,33 @@ impl<'a, P: Pager> BTree<'a, P> {
             num_cell: h.num_cells as usize,
             next: 0,
         })
+    }
+    ///split root leaf into 2 leafs and and convert root to internal node
+    pub fn split_root_leaf(&mut self, page: &Page, key: i64, payload: &[u8]) -> Result<()> {
+        //store cells in vec
+        let mut cells = read_cells(page)?;
+        //pos for new entry return duplicate key if already in the vec
+        let Err(pos) = cells.binary_search_by_key(&key, |c| c.0) else {
+            return Err(Error::DuplicateKey(key));
+        };
+        // insert entry in pos
+        cells.insert(pos, (key, payload.to_vec()));
+        //split index for new leaves
+        let mid = split_index(&cells);
+        //allocate new pages id for leaves
+        let left_id = self.pager.allocate_page()?;
+        let right_id = self.pager.allocate_page()?;
+        //build new leaves pages
+        let left = build_leaf(&cells[..mid], right_id); //points to right_id
+        let right = build_leaf(&cells[mid..], 0); //points to 0(none)
+        //id for last entry in left page
+        let sep = cells[mid - 1].0;
+        let root = build_internal(&[(left_id, sep)], right_id);
+
+        //persist to disk children first, parent last
+        self.pager.write_page(left_id, &left)?;
+        self.pager.write_page(right_id, &right)?;
+        self.pager.write_page(self.root, &root)
     }
 }
 
@@ -251,4 +279,16 @@ fn build_internal(entries: &[(u32, i64)], right_most: PageNo) -> Page {
     }
     .write_to(page.as_slice_mut());
     page
+}
+
+fn split_index(cells: &[(i64, Vec<u8>)]) -> usize {
+    let total: usize = cells.iter().map(|(_, p)| 12 + p.len()).sum();
+    let mut acc = 0;
+    for (i, (_, p)) in cells.iter().enumerate() {
+        acc += 12 + p.len();
+        if acc * 2 >= total {
+            return (i + 1).clamp(1, cells.len());
+        }
+    }
+    cells.len() - 1
 }
