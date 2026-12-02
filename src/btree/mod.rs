@@ -27,7 +27,7 @@ impl<'a, P: Pager> BTree<'a, P> {
             num_cells: 0,
             free_start: HEADER_SIZE as u16,
             free_end: PAGE_SIZE as u16,
-            next_leaf: 0,
+            right_sibling: 0,
         }
         .write_to(&mut buf.as_slice_mut());
         //persist the buf
@@ -202,4 +202,34 @@ fn read_cell(page: &Page, i: usize) -> Result<(i64, Vec<u8>)> {
         return Err(Error::Corrupt("cell out of bound".to_string()));
     }
     Ok((key, page.as_slice()[off + 10..end].to_vec()))
+}
+
+fn read_cells(page: &Page) -> Result<Vec<(i64, Vec<u8>)>> {
+    let n = NodeHeader::read_from(page.as_slice())?.num_cells as usize;
+    (0..n).map(|i| read_cell(page, i)).collect()
+}
+
+fn build_leaf(cells: &[(i64, Vec<u8>)], right_sibling: PageNo) -> Page {
+    let mut page = Page::zeroed();
+    let mut free_end = PAGE_SIZE;
+    for (i, (k, p)) in cells.iter().enumerate() {
+        let size = 10 + p.len();
+        free_end -= size;
+        page.as_slice_mut()[free_end..free_end + 8].copy_from_slice(&k.to_le_bytes());
+        page.as_slice_mut()[free_end + 8..free_end + 10]
+            .copy_from_slice(&(p.len() as u16).to_le_bytes());
+        page.as_slice_mut()[free_end + 10..size + free_end].copy_from_slice(p);
+        let s = HEADER_SIZE + i * 2;
+        page.as_slice_mut()[s..s + 2].copy_from_slice(&(free_end as u16).to_le_bytes());
+    }
+    debug_assert!(free_end >= HEADER_SIZE + cells.len() * 2);
+    NodeHeader {
+        node_type: NodeType::Leaf,
+        num_cells: cells.len() as u16,
+        free_start: ((HEADER_SIZE + cells.len() * 2) as u16),
+        free_end: free_end as u16,
+        right_sibling,
+    }
+    .write_to(page.as_slice_mut());
+    page
 }
