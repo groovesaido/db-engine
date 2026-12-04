@@ -15,6 +15,10 @@ pub struct Iter<'t, 'a, P: Pager> {
 }
 
 impl<'a, P: Pager> BTree<'a, P> {
+    ///pager
+    pub fn pager(&self) -> &P {
+        self.pager
+    }
     ///Create a new btree
     pub fn create(pager: &'a mut P) -> Result<Self> {
         //allocate fresh page for root
@@ -139,6 +143,19 @@ impl<'a, P: Pager> BTree<'a, P> {
         self.pager.write_page(right_id, &right)?;
         self.pager.write_page(self.root, &root)
     }
+
+    ///Traverses the tree from root to leaf node
+    fn find_leaf(&mut self, key: i64) -> Result<(PageNo, Page)> {
+        let mut no = self.root;
+        loop {
+            let page = self.pager.read_page(no)?.to_owned();
+            let h = NodeHeader::read_from(page.as_slice())?;
+            if h.node_type == NodeType::Leaf {
+                return Ok((no, page));
+            }
+            no = child_for(&page, &h, key)?;
+        }
+    }
 }
 
 impl<'t, 'a, P: Pager> Iterator for Iter<'t, 'a, P> {
@@ -232,7 +249,7 @@ fn read_cell(page: &Page, i: usize) -> Result<(i64, Vec<u8>)> {
     Ok((key, page.as_slice()[off + 10..end].to_vec()))
 }
 
-fn read_cells(page: &Page) -> Result<Vec<(i64, Vec<u8>)>> {
+pub fn read_cells(page: &Page) -> Result<Vec<(i64, Vec<u8>)>> {
     let n = NodeHeader::read_from(page.as_slice())?.num_cells as usize;
     (0..n).map(|i| read_cell(page, i)).collect()
 }
@@ -291,4 +308,28 @@ fn split_index(cells: &[(i64, Vec<u8>)]) -> usize {
         }
     }
     cells.len() - 1
+}
+
+fn child_for(page: &Page, h: &NodeHeader, key: i64) -> Result<PageNo> {
+    for i in 0..h.num_cells as usize {
+        let off = HEADER_SIZE + 12 * i;
+        let sep = i64::from_le_bytes(page.as_slice()[off + 4..off + 12].try_into().unwrap());
+        if key <= sep {
+            return Ok(u32::from_le_bytes(
+                page.as_slice()[off..off + 4].try_into().unwrap(),
+            ));
+        }
+    }
+    Ok(h.right_sibling)
+}
+
+pub fn leaf_capacity(payload_len: usize) -> usize {
+    (PAGE_SIZE - HEADER_SIZE) / (10 + payload_len + 2)
+}
+
+pub fn internal_entry(page: &Page, i: usize) -> (u32, i64) {
+    let o = HEADER_SIZE + 12 * i;
+    let child = u32::from_le_bytes(page.as_slice()[o..o + 4].try_into().unwrap());
+    let key = i64::from_le_bytes(page.as_slice()[o + 4..o + 12].try_into().unwrap());
+    (child, key)
 }

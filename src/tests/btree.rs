@@ -1,4 +1,12 @@
-use crate::{btree::BTree, error::Error, pager::memory::MemoryPager};
+use crate::{
+    btree::{
+        BTree, internal_entry, leaf_capacity,
+        nodeheader::{NodeHeader, NodeType},
+        read_cells,
+    },
+    error::Error,
+    pager::{Pager, memory::MemoryPager},
+};
 
 #[test]
 fn insert_then_get() {
@@ -69,4 +77,61 @@ fn fill_up_then_page_full() {
     for i in 0..k {
         assert!(t.get(i).unwrap().is_some());
     }
+}
+
+// SPLITTING
+
+fn fill_one_split(t: &mut BTree<MemoryPager>, n: usize) -> Vec<i64> {
+    let cap = leaf_capacity(8);
+    let keys: Vec<i64> = (0..(cap + 1) as i64).map(|k| k * 10).collect();
+    for &k in &keys {
+        t.insert(k, &[0u8; 8]).unwrap();
+    }
+    keys
+}
+
+#[test]
+fn split_at_threshold_makes_two_leaves() {
+    let mut pager = MemoryPager::new();
+    let mut t = BTree::create(&mut pager).unwrap();
+    let root_before = t.root();
+    let cap = leaf_capacity(8);
+    for k in 0..cap as i64 {
+        t.insert(k * 10, &[0u8; 8]).unwrap();
+    }
+    let p = t.pager().read_page(root_before).unwrap();
+    //still a leaf
+    assert_eq!(
+        NodeHeader::read_from(p.as_slice()).unwrap().node_type,
+        NodeType::Leaf
+    );
+    t.insert(cap as i64 * 10, &[0u8; 8]).unwrap();
+    let root = t.pager().read_page(root_before).unwrap();
+    let h = NodeHeader::read_from(root.as_slice()).unwrap();
+    assert_eq!(h.node_type, NodeType::Internal);
+    assert_eq!(h.num_cells, 1);
+
+    //children
+    let (left_id, sep) = internal_entry(&root, 0);
+    let right_id = h.right_sibling;
+    let left = read_cells(&t.pager().read_page(left_id).unwrap()).unwrap();
+    let right = read_cells(&t.pager().read_page(right_id).unwrap()).unwrap();
+    //right and left have equal or off by one entries
+    assert!(left.len().abs_diff(right.len()) <= 1);
+    //last key of left is equal to separator
+    assert_eq!(left.last().unwrap().0, sep);
+    //all entries satisfy the condition
+    assert!(left.iter().all(|c| c.0 <= sep));
+    assert!(right.iter().all(|c| c.0 > sep));
+    //entries after separation equals entries before separation
+    assert_eq!(left.len() + right.len(), cap + 1);
+}
+
+#[test]
+fn root_stable_after_split() {
+    let mut pager = MemoryPager::new();
+    let mut t = BTree::create(&mut pager).unwrap();
+    let r = t.root();
+    fill_one_split(&mut t, 0);
+    assert_eq!(t.root(), r);
 }
