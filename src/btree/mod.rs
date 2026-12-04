@@ -57,8 +57,7 @@ impl<'a, P: Pager> BTree<'a, P> {
     /// insert into btree
     pub fn insert(&mut self, key: i64, payload: &[u8]) -> Result<()> {
         //1.Read root page
-        let mut page = self.pager.read_page(self.root)?.to_owned();
-
+        let (leaf_no, mut page) = self.find_leaf(key)?;
         //2.header
         let header = NodeHeader::read_from(page.as_slice())?;
         let n = header.num_cells as usize;
@@ -70,7 +69,7 @@ impl<'a, P: Pager> BTree<'a, P> {
             Err(idx) => {
                 if leaf_insert(&mut page, idx, key, payload)? {
                     //persist the data
-                    self.pager.write_page(self.root, &page)
+                    self.pager.write_page(leaf_no, &page)
                 } else {
                     //splitting
                     return self.split_root_leaf(&page, key, payload);
@@ -79,9 +78,10 @@ impl<'a, P: Pager> BTree<'a, P> {
         }
     }
     ///Get a payload from a key
+    ///
+    /// Return Result Option Vec<u8>
     pub fn get(&mut self, key: i64) -> Result<Option<Vec<u8>>> {
-        //1.read root page
-        let page = self.pager.read_page(self.root)?;
+        let (_no, page) = self.find_leaf(key)?;
         let buf = page.as_slice();
         //2. binary search
         let n = NodeHeader::read_from(page.as_slice())?.num_cells as usize;

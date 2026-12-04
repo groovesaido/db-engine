@@ -135,3 +135,20 @@ fn root_stable_after_split() {
     fill_one_split(&mut t, 0);
     assert_eq!(t.root(), r);
 }
+
+#[test]
+fn insert_into_both_ranges_after_split() {
+    let mut pager = MemoryPager::new();
+    let mut t = BTree::create(&mut pager).unwrap();
+    let keys = fill_one_split(&mut t, 0);
+
+    let low = keys[1] + 1;
+    let high = keys[keys.len() - 2] + 1;
+    t.insert(low, b"low").unwrap();
+    t.insert(high, b"high").unwrap();
+    assert_eq!(t.get(low).unwrap(), Some(b"low".to_vec()));
+    assert_eq!(t.get(high).unwrap(), Some(b"high".to_vec()));
+    for &k in &keys {
+        assert!(t.get(k).unwrap().is_some(), "missing key:{k}")
+    }
+}
