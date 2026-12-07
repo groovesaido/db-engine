@@ -1,13 +1,26 @@
 use crate::{
     btree::{
-        BTree, internal_entry, leaf_capacity,
-        nodeheader::{NodeHeader, NodeType},
-        read_cells,
+        BTree,
+        helpers::*,
+        nodeheader::{HEADER_SIZE, NodeHeader, NodeType},
     },
     error::Error,
-    pager::{Pager, memory::MemoryPager},
+    pager::{PAGE_SIZE, Page, Pager, memory::MemoryPager},
 };
+pub fn leaf_capacity(payload_len: usize) -> usize {
+    (PAGE_SIZE - HEADER_SIZE) / (10 + payload_len + 2)
+}
 
+// SPLITTING
+
+fn fill_one_split(t: &mut BTree<MemoryPager>, n: usize) -> Vec<i64> {
+    let cap = leaf_capacity(8);
+    let keys: Vec<i64> = (0..(cap + 1) as i64).map(|k| k * 10).collect();
+    for &k in &keys {
+        t.insert(k, &[0u8; 8]).unwrap();
+    }
+    keys
+}
 #[test]
 fn insert_then_get() {
     let mut pager = MemoryPager::new();
@@ -79,17 +92,6 @@ fn fill_up_then_page_full() {
     }
 }
 
-// SPLITTING
-
-fn fill_one_split(t: &mut BTree<MemoryPager>, n: usize) -> Vec<i64> {
-    let cap = leaf_capacity(8);
-    let keys: Vec<i64> = (0..(cap + 1) as i64).map(|k| k * 10).collect();
-    for &k in &keys {
-        t.insert(k, &[0u8; 8]).unwrap();
-    }
-    keys
-}
-
 #[test]
 fn split_at_threshold_makes_two_leaves() {
     let mut pager = MemoryPager::new();
@@ -151,4 +153,12 @@ fn insert_into_both_ranges_after_split() {
     for &k in &keys {
         assert!(t.get(k).unwrap().is_some(), "missing key:{k}")
     }
+}
+#[test]
+fn iterate_across_leaves_sorted() {
+    let mut pager = MemoryPager::new();
+    let mut t = BTree::create(&mut pager).unwrap();
+    let keys = fill_one_split(&mut t, 0);
+    let got: Vec<i64> = t.iter().unwrap().map(|r| r.unwrap().0).collect();
+    assert_eq!(got, keys);
 }
