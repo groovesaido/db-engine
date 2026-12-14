@@ -92,11 +92,15 @@ pub fn build_leaf(cells: &[(i64, Vec<u8>)], right_sibling: PageNo) -> Page {
     for (i, (k, p)) in cells.iter().enumerate() {
         let size = 10 + p.len();
         free_end -= size;
+        //write key
         page.as_slice_mut()[free_end..free_end + 8].copy_from_slice(&k.to_le_bytes());
+        //write payload len
         page.as_slice_mut()[free_end + 8..free_end + 10]
             .copy_from_slice(&(p.len() as u16).to_le_bytes());
+        //write payload
         page.as_slice_mut()[free_end + 10..size + free_end].copy_from_slice(p);
         let s = HEADER_SIZE + i * 2;
+        //write slots
         page.as_slice_mut()[s..s + 2].copy_from_slice(&(free_end as u16).to_le_bytes());
     }
     debug_assert!(free_end >= HEADER_SIZE + cells.len() * 2);
@@ -141,7 +145,38 @@ pub fn split_index(cells: &[(i64, Vec<u8>)]) -> usize {
     }
     cells.len() - 1
 }
-
+/// Determines which child page to traverse when searching an internal node.
+///
+/// Iterates through the node's separator keys to find the appropriate
+/// child for the given key. If the key is less than or equal to a
+/// separator key, returns the page number of the child associated
+/// with that separator. If no separator matches, returns the
+/// rightmost child referenced by the node's `right_sibling` field.
+///
+/// # Arguments
+///
+/// * `page` - The internal node page containing the child pointers
+///   and separator keys.
+/// * `h` - The header of the internal node, containing its metadata
+///   and number of entries.
+/// * `key` - The key used to determine which child page to traverse.
+///
+/// # Returns
+///
+/// The [`PageNo`] of the child page that should be searched.
+///
+/// # Errors
+///
+/// Returns an error if the function cannot determine a valid child
+/// page.
+///
+/// # Notes
+///
+/// Internal entries are stored as a 4-byte child page number followed
+/// by an 8-byte separator key (12 bytes per entry).
+///
+/// The separator keys define the key ranges of their respective
+/// child pages.
 pub fn child_for(page: &Page, h: &NodeHeader, key: i64) -> Result<PageNo> {
     for i in 0..h.num_cells as usize {
         let off = HEADER_SIZE + 12 * i;
@@ -155,10 +190,30 @@ pub fn child_for(page: &Page, h: &NodeHeader, key: i64) -> Result<PageNo> {
     Ok(h.right_sibling)
 }
 
+///returns entry of an internal node
 pub fn internal_entry(page: &Page, i: usize) -> (u32, i64) {
     // collect entries of internal node
     let o = HEADER_SIZE + 12 * i;
     let child = u32::from_le_bytes(page.as_slice()[o..o + 4].try_into().unwrap());
     let key = i64::from_le_bytes(page.as_slice()[o + 4..o + 12].try_into().unwrap());
     (child, key)
+}
+///internal node capacity
+
+pub fn read_internal(page: &Page) -> Result<(Vec<(u32, i64)>, u32)> {
+    //header data
+    let h = NodeHeader::read_from(page.as_slice())?;
+    //make sure its internal node
+    if h.node_type != NodeType::Internal {
+        return Err(Error::Corrupt("expected internal node".to_string()));
+    }
+    //make sure its in bound
+    let n = h.num_cells as usize;
+    if HEADER_SIZE + n * 12 > PAGE_SIZE {
+        return Err(Error::Corrupt("internal cells out of bounds".to_string()));
+    }
+    //retrieve entry data (child,key)
+    let entries = (0..n).map(|i| internal_entry(page, i)).collect();
+    //return (entries,righ_sibling) the node
+    Ok((entries, h.right_sibling))
 }

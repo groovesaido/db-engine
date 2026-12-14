@@ -8,7 +8,7 @@ pub enum Error {
     DuplicateKey(i64),
     KeyNotFound(i64),
     Corrupt(String),
-    PageFull,
+    PayloadTooLarge,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -21,7 +21,7 @@ impl std::fmt::Display for Error {
             Error::DuplicateKey(n) => write!(f, "Key {} already exists", n),
             Error::KeyNotFound(n) => write!(f, "Key {} is not found", n),
             Error::Corrupt(n) => write!(f, "{}", n),
-            Error::PageFull => write!(f, "page is full todo splitting"),
+            Error::PayloadTooLarge => write!(f, "page is full todo splitting"),
         }
     }
 }

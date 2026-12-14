@@ -1,10 +1,13 @@
 pub mod helpers;
 pub mod nodeheader;
+
 use crate::btree::helpers::*;
 use crate::btree::nodeheader::*;
 use crate::error::*;
 use crate::pager::*;
 
+const MAX_PAYLOAD: usize = PAGE_SIZE / 4;
+const INTERNAL_CAP: usize = (PAGE_SIZE - HEADER_SIZE) / 12;
 pub struct BTree<'a, P: Pager> {
     pager: &'a mut P,
     root: PageNo,
@@ -143,23 +146,18 @@ impl<'a, P: Pager> BTree<'a, P> {
     /// Keys are maintained in sorted order within leaf nodes.
     /// Duplicate keys are not allowed.
     pub fn insert(&mut self, key: i64, payload: &[u8]) -> Result<()> {
-        //1.Read root page
-        let (leaf_no, mut page) = self.find_leaf(key)?;
-        //2.header
-        let header = NodeHeader::read_from(page.as_slice())?;
-        let n = header.num_cells as usize;
-
-        //3.binary search
-        let search_result = search(&page, key, n);
-        match search_result {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(Error::PayloadTooLarge);
+        }
+        let (ancestors, leaf_no, mut page) = self.find_path(key)?;
+        let n = NodeHeader::read_from(page.as_slice())?.num_cells as usize;
+        match search(&page, key, n) {
             Ok(_) => Err(Error::DuplicateKey(key)),
             Err(idx) => {
                 if leaf_insert(&mut page, idx, key, payload)? {
-                    //persist the data
                     self.pager.write_page(leaf_no, &page)
                 } else {
-                    //splitting
-                    return self.split_root_leaf(&page, key, payload);
+                    self.split_leaf(ancestors, leaf_no, &page, key, payload)
                 }
             }
         }
@@ -328,6 +326,107 @@ impl<'a, P: Pager> BTree<'a, P> {
         self.pager.write_page(self.root, &root)
     }
 
+    fn split_leaf(
+        &mut self,
+        ancestors: Vec<PageNo>,
+        leaf_no: PageNo,
+        page: &Page,
+        key: i64,
+        payload: &[u8],
+    ) -> Result<()> {
+        //record the old sibling pointer to be linked to the right split leaf
+        let old_sibling = NodeHeader::read_from(page.as_slice())?.right_sibling;
+        let mut cells = read_cells(page)?;
+        //search if the key is available if not return duplicatekeys error
+        let Err(pos) = cells.binary_search_by_key(&key, |c| c.0) else {
+            return Err(Error::DuplicateKey(key));
+        };
+        //insert the new key and payload
+        cells.insert(pos, (key, payload.to_vec()));
+        //split when full
+        let mid = split_index(&cells);
+        // if the leaf to be split is root, allocate new page otherwise reassine the page number to left
+        let left_no = if leaf_no == self.root {
+            self.pager.allocate_page()?
+        } else {
+            leaf_no
+        };
+        let right_no = self.pager.allocate_page()?;
+
+        let left = build_leaf(&cells[..mid], right_no);
+        let right = build_leaf(&cells[mid..], old_sibling);
+        let sep = cells[mid - 1].0;
+        self.pager.write_page(right_no, &right)?;
+        self.pager.write_page(left_no, &left)?;
+        self.insert_into_parent(ancestors, left_no, right_no, sep)
+    }
+    fn insert_into_parent(
+        &mut self,
+        mut ancestors: Vec<PageNo>,
+        mut left: PageNo,
+        mut right: PageNo,
+        mut sep: i64,
+    ) -> Result<()> {
+        loop {
+            //ancestors is empty meaning there is no parent meaning left was root page
+            let Some(parent_no) = ancestors.pop() else {
+                let root = build_internal(&[(left, sep)], right);
+                return self.pager.write_page(self.root, &root);
+            };
+            //read the parent page to retrieve entries and rightmost sibling pointer
+            let page = self.pager.read_page(parent_no)?;
+            let (mut entries, mut rightmost) = read_internal(&page)?;
+
+            //find the child that split
+            if let Some(i) = entries.iter().position(|e| e.0 == left) {
+                let old_key = entries[i].1;
+                //replace the old separator
+                entries[i] = (left, sep);
+
+                entries.insert(i + 1, (right, old_key));
+            }
+            //when the split child was the right_sibling
+            else if rightmost == left {
+                //append the new entry and replace the right_sibling
+                entries.push((left, sep));
+                rightmost = right;
+            } else {
+                return Err(Error::Corrupt("child not found in parent".to_string()));
+            }
+            //checking if the parent can accomodate the new entry
+            if entries.len() <= INTERNAL_CAP {
+                return self
+                    .pager
+                    .write_page(parent_no, &build_internal(&entries, rightmost));
+            }
+            //if parent node overflows
+            //splitting the parent node
+            let mid = entries.len() / 2;
+            //separator to be promoted to the grandparent node
+            let promoted = entries[mid].1;
+
+            //construct the 2 internal node
+            let left_page = build_internal(&entries[..mid], entries[mid].0);
+            let right_page = build_internal(&entries[mid + 1..], rightmost);
+
+            //allocate pages
+            //if parent is root allocate new page else reasign parent page
+            let new_left = if parent_no == self.root {
+                self.pager.allocate_page()?
+            } else {
+                parent_no
+            };
+            let new_right = self.pager.allocate_page()?;
+            //write the pages
+            self.pager.write_page(new_left, &left_page)?;
+            self.pager.write_page(new_right, &right_page)?;
+
+            //propagate the split upwards
+            left = new_left;
+            right = new_right;
+            sep = promoted;
+        }
+    }
     /// Traverses the B-tree from the root to locate the leaf node
     /// where the specified key should be stored.
     ///
@@ -363,6 +462,19 @@ impl<'a, P: Pager> BTree<'a, P> {
             if h.node_type == NodeType::Leaf {
                 return Ok((no, page));
             }
+            no = child_for(&page, &h, key)?;
+        }
+    }
+    fn find_path(&mut self, key: i64) -> Result<(Vec<PageNo>, PageNo, Page)> {
+        let mut ancestors = Vec::new();
+        let mut no = self.root;
+        loop {
+            let page = self.pager.read_page(no)?.to_owned();
+            let h = NodeHeader::read_from(page.as_slice())?;
+            if h.node_type == NodeType::Leaf {
+                return Ok((ancestors, no, page));
+            }
+            ancestors.push(no);
             no = child_for(&page, &h, key)?;
         }
     }

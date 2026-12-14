@@ -21,6 +21,42 @@ fn fill_one_split(t: &mut BTree<MemoryPager>, n: usize) -> Vec<i64> {
     }
     keys
 }
+fn check_page_invariants(page: &Page) {
+    let h = NodeHeader::read_from(&page.as_slice()).unwrap();
+    assert!(h.free_end as usize <= PAGE_SIZE);
+    assert!(h.free_start <= h.free_end);
+    match h.node_type {
+        NodeType::Leaf => {
+            assert_eq!(
+                h.free_start as usize,
+                HEADER_SIZE + h.num_cells as usize * 2
+            );
+            let mut spans = vec![];
+            let mut prev = i64::MIN;
+            for i in 0..h.num_cells as usize {
+                let off = slot(page, i);
+                let (k, p) = read_cell(page, i).unwrap();
+                assert!(off >= h.free_end as usize);
+                assert!(i == 0 || k > prev);
+                prev = k;
+                spans.push((off, off + 10 + p.len()));
+            }
+            spans.sort();
+            for w in spans.windows(2) {
+                assert!(w[0].1 <= w[1].0, "cells overlap")
+            }
+            if let Some(last) = spans.last() {
+                assert!(last.1 <= PAGE_SIZE)
+            }
+        }
+        NodeType::Internal => {
+            assert_eq!(
+                h.free_start as usize,
+                HEADER_SIZE + h.num_cells as usize * 12
+            )
+        }
+    }
+}
 #[test]
 fn insert_then_get() {
     let mut pager = MemoryPager::new();
@@ -161,4 +197,31 @@ fn iterate_across_leaves_sorted() {
     let keys = fill_one_split(&mut t, 0);
     let got: Vec<i64> = t.iter().unwrap().map(|r| r.unwrap().0).collect();
     assert_eq!(got, keys);
+}
+
+#[test]
+fn differential_vs_btreemap_one_split() {
+    use std::collections::BTreeMap;
+    let mut pager = MemoryPager::new();
+    let mut t = BTree::create(&mut pager).unwrap();
+    let mut model = BTreeMap::new();
+    let cap = leaf_capacity(8);
+    for i in 0..=cap {
+        let k = ((i * 7919) % 100_003) as i64;
+        t.insert(k, &k.to_le_bytes()).unwrap();
+        model.insert(k, k.to_le_bytes().to_vec());
+    }
+    let got: Vec<(i64, Vec<u8>)> = t.iter().unwrap().map(|r| r.unwrap()).collect();
+    let want: Vec<(i64, Vec<u8>)> = model.into_iter().collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn page_invariants_after_split() {
+    let mut pager = MemoryPager::new();
+    let mut t = BTree::create(&mut pager).unwrap();
+    fill_one_split(&mut t, 0);
+    for no in 1..=3u32 {
+        check_page_invariants(t.pager().read_page(no).unwrap());
+    }
 }
