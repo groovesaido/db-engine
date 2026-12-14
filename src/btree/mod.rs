@@ -1,7 +1,13 @@
+pub mod helpers;
 pub mod nodeheader;
+
+use crate::btree::helpers::*;
 use crate::btree::nodeheader::*;
 use crate::error::*;
 use crate::pager::*;
+
+const MAX_PAYLOAD: usize = PAGE_SIZE / 4;
+const INTERNAL_CAP: usize = (PAGE_SIZE - HEADER_SIZE) / 12;
 pub struct BTree<'a, P: Pager> {
     pager: &'a mut P,
     root: PageNo,
@@ -12,14 +18,48 @@ pub struct Iter<'t, 'a, P: Pager> {
     page: Page,
     num_cell: usize,
     next: usize,
+    next_leaf: PageNo,
 }
 
 impl<'a, P: Pager> BTree<'a, P> {
-    ///pager
+    /// Returns an immutable reference to the pager used by this B-tree.
+    ///
+    /// Allows read-only access to the underlying pager without transferring
+    /// ownership or allowing mutation through this reference.
+    ///
+    /// # Returns
+    ///
+    /// A shared reference to the pager.
     pub fn pager(&self) -> &P {
         self.pager
     }
-    ///Create a new btree
+
+    /// Creates a new B-tree with an empty leaf node as its root.
+    ///
+    /// Allocates a new page from the pager, initializes it as an empty
+    /// leaf node, and persists it to storage.
+    ///
+    /// # Arguments
+    ///
+    /// * `pager` - A mutable reference to the pager used to allocate,
+    ///   read, and write pages.
+    ///
+    /// # Returns
+    ///
+    /// Returns a `Result<Self>` containing the newly created B-tree
+    /// on success, or an error if page allocation or writing fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// * A new page cannot be allocated.
+    /// * The initialized root page cannot be written to storage.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let tree = BTree::create(&mut pager)?;
+    /// ```
     pub fn create(pager: &'a mut P) -> Result<Self> {
         //allocate fresh page for root
         let root_id = pager.allocate_page()?;
@@ -44,42 +84,111 @@ impl<'a, P: Pager> BTree<'a, P> {
         })
     }
 
-    ///opens the btree
+    /// Opens an existing B-tree using the provided pager and root page.
+    ///
+    /// Associates the B-tree with an existing root page without allocating
+    /// or modifying any pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `pager` - A mutable reference to the pager used for page operations.
+    /// * `root` - The page number of the B-tree's root node.
+    ///
+    /// # Returns
+    ///
+    /// A B-tree instance associated with the specified pager and root page.
+    ///
+    /// # Note
+    ///
+    /// This method assumes that the specified root page exists and contains
+    /// a valid B-tree node. It does not validate the page contents.
     pub fn open(pager: &'a mut P, root: PageNo) -> Self {
         Self { pager, root }
     }
 
-    ///return the root node
+    /// Returns the page number of the B-tree's root node.
+    ///
+    /// # Returns
+    ///
+    /// The [`PageNo`] identifying the root page.
     pub fn root(&self) -> PageNo {
         self.root
     }
 
-    /// insert into btree
+    /// Inserts a key-value pair into the B-tree.
+    ///
+    /// Searches for the leaf node where the key belongs, checks whether the
+    /// key already exists, and inserts the key and its associated payload
+    /// in sorted order.
+    ///
+    /// If the leaf node does not have enough space for the new entry, it
+    /// splits the root leaf and redistributes its entries.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The unique `i64` key to insert into the B-tree.
+    /// * `payload` - A byte slice containing the value associated with the key.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` if the insertion succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// * The key already exists in the B-tree (`DuplicateKey`).
+    /// * The target leaf page cannot be read.
+    /// * The leaf node cannot be updated or persisted.
+    /// * The root leaf cannot be split successfully.
+    ///
+    /// # Notes
+    ///
+    /// Keys are maintained in sorted order within leaf nodes.
+    /// Duplicate keys are not allowed.
     pub fn insert(&mut self, key: i64, payload: &[u8]) -> Result<()> {
-        //1.Read root page
-        let (leaf_no, mut page) = self.find_leaf(key)?;
-        //2.header
-        let header = NodeHeader::read_from(page.as_slice())?;
-        let n = header.num_cells as usize;
-
-        //3.binary search
-        let search_result = search(&page, key, n);
-        match search_result {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(Error::PayloadTooLarge);
+        }
+        let (ancestors, leaf_no, mut page) = self.find_path(key)?;
+        let n = NodeHeader::read_from(page.as_slice())?.num_cells as usize;
+        match search(&page, key, n) {
             Ok(_) => Err(Error::DuplicateKey(key)),
             Err(idx) => {
                 if leaf_insert(&mut page, idx, key, payload)? {
-                    //persist the data
                     self.pager.write_page(leaf_no, &page)
                 } else {
-                    //splitting
-                    return self.split_root_leaf(&page, key, payload);
+                    self.split_leaf(ancestors, leaf_no, &page, key, payload)
                 }
             }
         }
     }
-    ///Get a payload from a key
+
+    /// Retrieves the payload associated with a given key.
     ///
-    /// Return Result Option Vec<u8>
+    /// Searches for the leaf node containing the specified key and performs
+    /// a binary search to locate the corresponding entry. If the key exists,
+    /// its payload is extracted and returned as an owned byte vector.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key whose associated payload is being retrieved.
+    ///
+    /// # Returns
+    ///
+    /// * `Ok(Some(payload))` - If the key exists, returns its associated payload.
+    /// * `Ok(None)` - If the key does not exist in the B-tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// * The target leaf node cannot be located or read.
+    /// * The node header is invalid or corrupted.
+    /// * The payload extends beyond the page boundaries.
+    ///
+    /// # Notes
+    ///
+    /// The returned payload is an owned `Vec<u8>`, independent of the
+    /// underlying page buffer.
     pub fn get(&mut self, key: i64) -> Result<Option<Vec<u8>>> {
         let (_no, page) = self.find_leaf(key)?;
         let buf = page.as_slice();
@@ -104,19 +213,92 @@ impl<'a, P: Pager> BTree<'a, P> {
             }
         }
     }
-    ///Iterate through each key
+
+    /// Creates an iterator over the entries in the B-tree.
+    ///
+    /// Traverses the tree from the root node to the leftmost leaf node,
+    /// then initializes an iterator that can traverse the leaf nodes
+    /// in key order using their right-sibling pointers.
+    ///
+    /// # Returns
+    ///
+    /// Returns a `Result` containing an [`Iter`] initialized at the
+    /// leftmost leaf node.
+    ///
+    /// The iterator yields the key-payload entries in ascending key order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// * A page cannot be read from the pager.
+    /// * A node header cannot be read or is invalid.
+    ///
+    /// # Notes
+    ///
+    /// The iterator starts at the leftmost leaf node and uses the
+    /// `right_sibling` pointer to move between subsequent leaf nodes.
+    /// It does not load all entries into memory when it is created.
     pub fn iter(&mut self) -> Result<Iter<'_, 'a, P>> {
-        let root = self.root;
-        let page = self.pager.read_page(root)?.to_owned();
+        let mut no = self.root;
+        let page = loop {
+            let page = self.pager.read_page(no)?;
+            let h = NodeHeader::read_from(&page.as_slice())?;
+            if h.node_type == NodeType::Leaf {
+                break page.to_owned();
+            }
+            no = if h.num_cells > 0 {
+                internal_entry(&page, 0).0
+            } else {
+                h.right_sibling
+            }
+        };
         let h = NodeHeader::read_from(page.as_slice())?;
         Ok(Iter {
             tree: self,
             page,
             num_cell: h.num_cells as usize,
             next: 0,
+            next_leaf: h.right_sibling,
         })
     }
-    ///split root leaf into 2 leafs and and convert root to internal node
+
+    /// Splits a full root leaf node into two leaf nodes and replaces
+    /// the root with a new internal node.
+    ///
+    /// Reads the existing entries from the root leaf, inserts the new
+    /// key-payload pair in sorted order, and divides the resulting entries
+    /// into two leaf nodes.
+    ///
+    /// Allocates two new pages for the left and right leaf nodes, links
+    /// the left leaf to the right leaf using its sibling pointer, and
+    /// creates a new internal root containing the separator key.
+    ///
+    /// The original root page is preserved and overwritten with the
+    /// new internal node.
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The full root leaf page to split.
+    /// * `key` - The new key to insert.
+    /// * `payload` - The payload associated with the new key.
+    ///
+    /// # Returns
+    ///
+    /// Returns `Ok(())` if the split and all page writes succeed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// * The existing leaf entries cannot be read.
+    /// * The key already exists (`DuplicateKey`).
+    /// * New pages cannot be allocated.
+    /// * The new leaf or internal root pages cannot be persisted.
+    ///
+    /// # Notes
+    ///
+    /// The separator key is the largest key in the left leaf.
+    /// The new internal root references both child leaves.
+    /// Child pages are persisted before the root page.
     pub fn split_root_leaf(&mut self, page: &Page, key: i64, payload: &[u8]) -> Result<()> {
         //store cells in vec
         let mut cells = read_cells(page)?;
@@ -144,7 +326,134 @@ impl<'a, P: Pager> BTree<'a, P> {
         self.pager.write_page(self.root, &root)
     }
 
-    ///Traverses the tree from root to leaf node
+    fn split_leaf(
+        &mut self,
+        ancestors: Vec<PageNo>,
+        leaf_no: PageNo,
+        page: &Page,
+        key: i64,
+        payload: &[u8],
+    ) -> Result<()> {
+        //record the old sibling pointer to be linked to the right split leaf
+        let old_sibling = NodeHeader::read_from(page.as_slice())?.right_sibling;
+        let mut cells = read_cells(page)?;
+        //search if the key is available if not return duplicatekeys error
+        let Err(pos) = cells.binary_search_by_key(&key, |c| c.0) else {
+            return Err(Error::DuplicateKey(key));
+        };
+        //insert the new key and payload
+        cells.insert(pos, (key, payload.to_vec()));
+        //split when full
+        let mid = split_index(&cells);
+        // if the leaf to be split is root, allocate new page otherwise reassine the page number to left
+        let left_no = if leaf_no == self.root {
+            self.pager.allocate_page()?
+        } else {
+            leaf_no
+        };
+        let right_no = self.pager.allocate_page()?;
+
+        let left = build_leaf(&cells[..mid], right_no);
+        let right = build_leaf(&cells[mid..], old_sibling);
+        let sep = cells[mid - 1].0;
+        self.pager.write_page(right_no, &right)?;
+        self.pager.write_page(left_no, &left)?;
+        self.insert_into_parent(ancestors, left_no, right_no, sep)
+    }
+    fn insert_into_parent(
+        &mut self,
+        mut ancestors: Vec<PageNo>,
+        mut left: PageNo,
+        mut right: PageNo,
+        mut sep: i64,
+    ) -> Result<()> {
+        loop {
+            //ancestors is empty meaning there is no parent meaning left was root page
+            let Some(parent_no) = ancestors.pop() else {
+                let root = build_internal(&[(left, sep)], right);
+                return self.pager.write_page(self.root, &root);
+            };
+            //read the parent page to retrieve entries and rightmost sibling pointer
+            let page = self.pager.read_page(parent_no)?;
+            let (mut entries, mut rightmost) = read_internal(&page)?;
+
+            //find the child that split
+            if let Some(i) = entries.iter().position(|e| e.0 == left) {
+                let old_key = entries[i].1;
+                //replace the old separator
+                entries[i] = (left, sep);
+
+                entries.insert(i + 1, (right, old_key));
+            }
+            //when the split child was the right_sibling
+            else if rightmost == left {
+                //append the new entry and replace the right_sibling
+                entries.push((left, sep));
+                rightmost = right;
+            } else {
+                return Err(Error::Corrupt("child not found in parent".to_string()));
+            }
+            //checking if the parent can accomodate the new entry
+            if entries.len() <= INTERNAL_CAP {
+                return self
+                    .pager
+                    .write_page(parent_no, &build_internal(&entries, rightmost));
+            }
+            //if parent node overflows
+            //splitting the parent node
+            let mid = entries.len() / 2;
+            //separator to be promoted to the grandparent node
+            let promoted = entries[mid].1;
+
+            //construct the 2 internal node
+            let left_page = build_internal(&entries[..mid], entries[mid].0);
+            let right_page = build_internal(&entries[mid + 1..], rightmost);
+
+            //allocate pages
+            //if parent is root allocate new page else reasign parent page
+            let new_left = if parent_no == self.root {
+                self.pager.allocate_page()?
+            } else {
+                parent_no
+            };
+            let new_right = self.pager.allocate_page()?;
+            //write the pages
+            self.pager.write_page(new_left, &left_page)?;
+            self.pager.write_page(new_right, &right_page)?;
+
+            //propagate the split upwards
+            left = new_left;
+            right = new_right;
+            sep = promoted;
+        }
+    }
+    /// Traverses the B-tree from the root to locate the leaf node
+    /// where the specified key should be stored.
+    ///
+    /// Reads each internal node and uses its separator keys to determine
+    /// which child page to visit. Continues until a leaf node is reached.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key used to determine the target leaf node.
+    ///
+    /// # Returns
+    ///
+    /// Returns a tuple containing:
+    /// * `PageNo` - The page number of the located leaf node.
+    /// * `Page` - An owned copy of the leaf node's page data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// * A page cannot be read from the pager.
+    /// * A node header is invalid or corrupted.
+    /// * The appropriate child page cannot be determined.
+    ///
+    /// # Notes
+    ///
+    /// The method does not check whether the key exists. It only locates
+    /// the leaf node where the key would be found or inserted.
     fn find_leaf(&mut self, key: i64) -> Result<(PageNo, Page)> {
         let mut no = self.root;
         loop {
@@ -156,180 +465,49 @@ impl<'a, P: Pager> BTree<'a, P> {
             no = child_for(&page, &h, key)?;
         }
     }
+    fn find_path(&mut self, key: i64) -> Result<(Vec<PageNo>, PageNo, Page)> {
+        let mut ancestors = Vec::new();
+        let mut no = self.root;
+        loop {
+            let page = self.pager.read_page(no)?.to_owned();
+            let h = NodeHeader::read_from(page.as_slice())?;
+            if h.node_type == NodeType::Leaf {
+                return Ok((ancestors, no, page));
+            }
+            ancestors.push(no);
+            no = child_for(&page, &h, key)?;
+        }
+    }
 }
 
 impl<'t, 'a, P: Pager> Iterator for Iter<'t, 'a, P> {
     type Item = Result<(i64, Vec<u8>)>;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.next >= self.num_cell {
-            return None;
+        while self.next >= self.num_cell {
+            if self.next_leaf == 0 {
+                return None;
+            }
+            let page = match self.tree.pager.read_page(self.next_leaf) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.next_leaf = 0;
+                    return Some(Err(e));
+                }
+            };
+            let h = match NodeHeader::read_from(&page.as_slice()) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.next_leaf = 0;
+                    return Some(Err(e));
+                }
+            };
+            self.page = page.clone();
+            self.num_cell = h.num_cells as usize;
+            self.next = 0;
+            self.next_leaf = h.right_sibling;
         }
         let i = self.next;
         self.next += 1;
         Some(read_cell(&self.page, i))
     }
-}
-
-/*                                HELPER   METHODS            */
-fn slot(page: &Page, i: usize) -> usize {
-    //access pointer to key positin
-    let pointer = HEADER_SIZE + i * 2;
-    let page = page.as_slice();
-    u16::from_le_bytes([page[pointer], page[pointer + 1]]) as usize
-}
-
-fn key_at(page: &Page, i: usize) -> i64 {
-    let offset = slot(page, i);
-    let page = page.as_slice();
-    i64::from_le_bytes(page[offset..offset + 8].try_into().unwrap())
-}
-
-fn search(page: &Page, key: i64, n: usize) -> std::result::Result<usize, usize> {
-    //assign low idx o and high to n which represents number of slots
-    //if key is found return Ok(idx) else return Err(idx) .
-    //insertion to be placed at Err(idx) and KeyDuplicate error if key is found
-    let (mut low, mut high) = (0 as usize, n);
-    while low < high {
-        let mid = (high + low) / 2;
-        match key_at(page, mid).cmp(&key) {
-            std::cmp::Ordering::Equal => return Ok(mid),
-            std::cmp::Ordering::Less => low = mid + 1,
-            std::cmp::Ordering::Greater => high = mid,
-        }
-    }
-    Err(low)
-}
-fn leaf_insert(page: &mut Page, idx: usize, key: i64, payload: &[u8]) -> Result<bool> {
-    let buf = page.as_slice_mut();
-    let mut h = NodeHeader::read_from(&buf).unwrap();
-    let cell_size = 8 + 2 + payload.len();
-
-    //check for free space availability
-    if ((h.free_end - h.free_start) as usize) < (cell_size + 2) {
-        return Ok(false);
-    }
-    //available cell to store our data
-    let offset = h.free_end as usize - cell_size;
-    //8 bytes for key
-    buf[offset..offset + 8].copy_from_slice(&key.to_le_bytes());
-    //2 bytes for payload_lenght
-    buf[offset + 8..offset + 10].copy_from_slice(&(payload.len() as u16).to_le_bytes());
-    //remaining for payload var
-    buf[offset + 10..offset + cell_size].copy_from_slice(&payload);
-
-    //shift slots right to accomodate the new slot at index idx
-    // slots pos from ins to end
-    let ins = HEADER_SIZE + idx * 2;
-    let end = HEADER_SIZE + h.num_cells as usize * 2;
-
-    buf.copy_within(ins..end, ins + 2);
-
-    //write the new slot(pointer to cell)
-    buf[ins..ins + 2].copy_from_slice(&(offset as u16).to_le_bytes());
-
-    //update the nodeheader
-    h.num_cells += 1;
-    h.free_start += 2;
-    h.free_end = offset as u16;
-    h.write_to(buf);
-    Ok(true)
-}
-
-fn read_cell(page: &Page, i: usize) -> Result<(i64, Vec<u8>)> {
-    let off = slot(page, i);
-    if off + 10 > page.as_slice().len() {
-        return Err(Error::Corrupt("cell out of bound".to_string()));
-    }
-    let key = i64::from_le_bytes(page.as_slice()[off..off + 8].try_into().unwrap());
-    let len = u16::from_le_bytes([page.as_slice()[off + 8], page.as_slice()[off + 9]]) as usize;
-    let end = off + 10 + len;
-    if end > page.as_slice().len() {
-        return Err(Error::Corrupt("cell out of bound".to_string()));
-    }
-    Ok((key, page.as_slice()[off + 10..end].to_vec()))
-}
-
-pub fn read_cells(page: &Page) -> Result<Vec<(i64, Vec<u8>)>> {
-    let n = NodeHeader::read_from(page.as_slice())?.num_cells as usize;
-    (0..n).map(|i| read_cell(page, i)).collect()
-}
-
-fn build_leaf(cells: &[(i64, Vec<u8>)], right_sibling: PageNo) -> Page {
-    let mut page = Page::zeroed();
-    let mut free_end = PAGE_SIZE;
-    for (i, (k, p)) in cells.iter().enumerate() {
-        let size = 10 + p.len();
-        free_end -= size;
-        page.as_slice_mut()[free_end..free_end + 8].copy_from_slice(&k.to_le_bytes());
-        page.as_slice_mut()[free_end + 8..free_end + 10]
-            .copy_from_slice(&(p.len() as u16).to_le_bytes());
-        page.as_slice_mut()[free_end + 10..size + free_end].copy_from_slice(p);
-        let s = HEADER_SIZE + i * 2;
-        page.as_slice_mut()[s..s + 2].copy_from_slice(&(free_end as u16).to_le_bytes());
-    }
-    debug_assert!(free_end >= HEADER_SIZE + cells.len() * 2);
-    NodeHeader {
-        node_type: NodeType::Leaf,
-        num_cells: cells.len() as u16,
-        free_start: ((HEADER_SIZE + cells.len() * 2) as u16),
-        free_end: free_end as u16,
-        right_sibling,
-    }
-    .write_to(page.as_slice_mut());
-    page
-}
-
-fn build_internal(entries: &[(u32, i64)], right_most: PageNo) -> Page {
-    let mut page = Page::zeroed();
-    let free_end = PAGE_SIZE as u16;
-    for (i, (child, key)) in entries.iter().enumerate() {
-        let off = HEADER_SIZE + i * 12;
-        page.as_slice_mut()[off..off + 4].copy_from_slice(&child.to_le_bytes());
-        page.as_slice_mut()[off + 4..off + 12].copy_from_slice(&key.to_le_bytes());
-    }
-    NodeHeader {
-        node_type: NodeType::Internal,
-        num_cells: entries.len() as u16,
-        free_start: (HEADER_SIZE + entries.len() * 12) as u16,
-        free_end,
-        right_sibling: right_most,
-    }
-    .write_to(page.as_slice_mut());
-    page
-}
-
-fn split_index(cells: &[(i64, Vec<u8>)]) -> usize {
-    let total: usize = cells.iter().map(|(_, p)| 12 + p.len()).sum();
-    let mut acc = 0;
-    for (i, (_, p)) in cells.iter().enumerate() {
-        acc += 12 + p.len();
-        if acc * 2 >= total {
-            return (i + 1).clamp(1, cells.len());
-        }
-    }
-    cells.len() - 1
-}
-
-fn child_for(page: &Page, h: &NodeHeader, key: i64) -> Result<PageNo> {
-    for i in 0..h.num_cells as usize {
-        let off = HEADER_SIZE + 12 * i;
-        let sep = i64::from_le_bytes(page.as_slice()[off + 4..off + 12].try_into().unwrap());
-        if key <= sep {
-            return Ok(u32::from_le_bytes(
-                page.as_slice()[off..off + 4].try_into().unwrap(),
-            ));
-        }
-    }
-    Ok(h.right_sibling)
-}
-
-pub fn leaf_capacity(payload_len: usize) -> usize {
-    (PAGE_SIZE - HEADER_SIZE) / (10 + payload_len + 2)
-}
-
-pub fn internal_entry(page: &Page, i: usize) -> (u32, i64) {
-    let o = HEADER_SIZE + 12 * i;
-    let child = u32::from_le_bytes(page.as_slice()[o..o + 4].try_into().unwrap());
-    let key = i64::from_le_bytes(page.as_slice()[o + 4..o + 12].try_into().unwrap());
-    (child, key)
 }
