@@ -3,12 +3,12 @@ use std::collections::BTreeMap;
 use crate::{
     btree::{
         BTree,
-        helpers::{read_cells, read_internal},
+        helpers::{internal_entry, read_cells, read_internal},
         nodeheader::{NodeHeader, NodeType},
     },
     error::Error,
     pager::{PageNo, Pager, memory::MemoryPager},
-    tests::btree::check_page_invariants,
+    tests::btree::{check_page_invariants, leaf_capacity},
 };
 
 struct Rng(u64);
@@ -92,6 +92,24 @@ fn walk<P: Pager>(
     }
 }
 
+fn height<P: Pager>(t: &mut BTree<P>) -> usize {
+    let mut no = t.root();
+    let mut d = 1;
+    loop {
+        let p = t.pager().read_page(no).unwrap();
+        let h = NodeHeader::read_from(p.as_slice()).unwrap();
+        if h.node_type == NodeType::Leaf {
+            return d;
+        }
+        no = if h.num_cells > 0 {
+            internal_entry(&p, 0).0
+        } else {
+            h.right_sibling
+        };
+        d += 1;
+    }
+}
+
 #[test]
 
 fn random_10k_differential() {
@@ -119,6 +137,8 @@ fn random_10k_differential() {
         model.insert(k, payload);
         n += 1;
 
+        //verify root
+        assert_eq!(t.root(), root);
         //verify payload
         assert_eq!(t.get(k).unwrap().as_deref(), Some(model[&k].as_slice()));
 
@@ -132,4 +152,53 @@ fn random_10k_differential() {
     for (k, v) in &model {
         assert_eq!(t.get(*k).unwrap().as_deref(), Some(v.as_slice()));
     }
+}
+
+fn run_sequence(keys: impl Iterator<Item = i64>) {
+    let mut pager = MemoryPager::new();
+    let mut t = BTree::create(&mut pager).unwrap();
+    let root = t.root();
+    let mut model: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
+    for (i, k) in keys.enumerate() {
+        let payload = vec![(i % 251) as u8; 400];
+        t.insert(k, &payload).unwrap();
+        model.insert(k, payload);
+        assert_eq!(t.root(), root);
+        assert!(t.get(k).unwrap().is_some());
+        if (i + 1) % 100 == 0 {
+            assert_matches_model(&mut t, &model);
+        }
+    }
+    check_tree(&mut t);
+    assert_matches_model(&mut t, &model);
+}
+#[test]
+fn ascending_10k() {
+    run_sequence(0..10_000i64);
+}
+#[test]
+fn descending_10k() {
+    run_sequence((0..10_000i64).rev());
+}
+
+#[test]
+fn height_grows_one_level_at_a_time() {
+    let mut pager = MemoryPager::new();
+    let mut t = BTree::create(&mut pager).unwrap();
+    assert_eq!(height(&mut t), 1);
+    let cap = leaf_capacity(900);
+    let mut h = 1;
+    let mut grew_at = vec![];
+    for k in 0..500i64 {
+        t.insert(k, &[0u8; 900]).unwrap();
+        let nh = height(&mut t);
+        assert!(nh == h || nh == h + 1, "height jumped form {h} to {nh}");
+        if nh > h {
+            grew_at.push((k as usize + 1, nh));
+            h = nh
+        }
+    }
+    assert_eq!(grew_at[0], (cap + 1, 2));
+    assert!(h >= 4);
+    assert_eq!(check_tree(&mut t), h)
 }

@@ -347,22 +347,20 @@ impl<'a, P: Pager> BTree<'a, P> {
             let is_root = parent_no == self.root;
 
             // Reuse the parent page for the left half in all cases.
-            let new_left = parent_no;
+            let new_left = if is_root {
+                self.pager.allocate_page()?
+            } else {
+                parent_no
+            };
             let new_right = self.pager.allocate_page()?;
 
             self.pager.write_page(new_left, &left_page)?;
             self.pager.write_page(new_right, &right_page)?;
 
             if is_root {
-                // The old root page now holds the left half, so the new root
-                // needs a fresh page. Write it directly and update self.root.
-                let new_root_no = self.pager.allocate_page()?;
                 let new_root = build_internal(&[(new_left, promoted)], new_right);
-                self.pager.write_page(new_root_no, &new_root)?;
-                self.root = new_root_no;
-                return Ok(());
+                return self.pager.write_page(self.root, &new_root);
             }
-
             // Otherwise, propagate the split upward.
             left = new_left;
             right = new_right;
