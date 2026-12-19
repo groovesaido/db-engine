@@ -7,7 +7,12 @@ use crate::error::*;
 use crate::pager::*;
 
 const MAX_PAYLOAD: usize = PAGE_SIZE / 4;
-const INTERNAL_CAP: usize = (PAGE_SIZE - HEADER_SIZE) / 12;
+const INTERNAL_CAP: usize = if cfg!(test) {
+    4
+} else {
+    (PAGE_SIZE - HEADER_SIZE) / 12
+};
+
 pub struct BTree<'a, P: Pager> {
     pager: &'a mut P,
     root: PageNo,
@@ -262,70 +267,6 @@ impl<'a, P: Pager> BTree<'a, P> {
         })
     }
 
-    /// Splits a full root leaf node into two leaf nodes and replaces
-    /// the root with a new internal node.
-    ///
-    /// Reads the existing entries from the root leaf, inserts the new
-    /// key-payload pair in sorted order, and divides the resulting entries
-    /// into two leaf nodes.
-    ///
-    /// Allocates two new pages for the left and right leaf nodes, links
-    /// the left leaf to the right leaf using its sibling pointer, and
-    /// creates a new internal root containing the separator key.
-    ///
-    /// The original root page is preserved and overwritten with the
-    /// new internal node.
-    ///
-    /// # Arguments
-    ///
-    /// * `page` - The full root leaf page to split.
-    /// * `key` - The new key to insert.
-    /// * `payload` - The payload associated with the new key.
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` if the split and all page writes succeed.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// * The existing leaf entries cannot be read.
-    /// * The key already exists (`DuplicateKey`).
-    /// * New pages cannot be allocated.
-    /// * The new leaf or internal root pages cannot be persisted.
-    ///
-    /// # Notes
-    ///
-    /// The separator key is the largest key in the left leaf.
-    /// The new internal root references both child leaves.
-    /// Child pages are persisted before the root page.
-    pub fn split_root_leaf(&mut self, page: &Page, key: i64, payload: &[u8]) -> Result<()> {
-        //store cells in vec
-        let mut cells = read_cells(page)?;
-        //pos for new entry return duplicate key if already in the vec
-        let Err(pos) = cells.binary_search_by_key(&key, |c| c.0) else {
-            return Err(Error::DuplicateKey(key));
-        };
-        // insert entry in pos
-        cells.insert(pos, (key, payload.to_vec()));
-        //split index for new leaves
-        let mid = split_index(&cells);
-        //allocate new pages id for leaves
-        let left_id = self.pager.allocate_page()?;
-        let right_id = self.pager.allocate_page()?;
-        //build new leaves pages
-        let left = build_leaf(&cells[..mid], right_id); //points to right_id
-        let right = build_leaf(&cells[mid..], 0); //points to 0(none)
-        //id for last entry in left page
-        let sep = cells[mid - 1].0;
-        let root = build_internal(&[(left_id, sep)], right_id);
-
-        //persist to disk children first, parent last
-        self.pager.write_page(left_id, &left)?;
-        self.pager.write_page(right_id, &right)?;
-        self.pager.write_page(self.root, &root)
-    }
-
     fn split_leaf(
         &mut self,
         ancestors: Vec<PageNo>,
@@ -368,60 +309,61 @@ impl<'a, P: Pager> BTree<'a, P> {
         mut sep: i64,
     ) -> Result<()> {
         loop {
-            //ancestors is empty meaning there is no parent meaning left was root page
+            // No parent => `left` was the root; build a new root.
             let Some(parent_no) = ancestors.pop() else {
                 let root = build_internal(&[(left, sep)], right);
                 return self.pager.write_page(self.root, &root);
             };
-            //read the parent page to retrieve entries and rightmost sibling pointer
+
             let page = self.pager.read_page(parent_no)?;
             let (mut entries, mut rightmost) = read_internal(&page)?;
 
-            //find the child that split
+            // Locate the child that split.
             if let Some(i) = entries.iter().position(|e| e.0 == left) {
                 let old_key = entries[i].1;
-                //replace the old separator
                 entries[i] = (left, sep);
-
                 entries.insert(i + 1, (right, old_key));
-            }
-            //when the split child was the right_sibling
-            else if rightmost == left {
-                //append the new entry and replace the right_sibling
+            } else if rightmost == left {
                 entries.push((left, sep));
                 rightmost = right;
             } else {
                 return Err(Error::Corrupt("child not found in parent".to_string()));
             }
-            //checking if the parent can accomodate the new entry
+
+            // Fits in the parent as-is.
             if entries.len() <= INTERNAL_CAP {
                 return self
                     .pager
                     .write_page(parent_no, &build_internal(&entries, rightmost));
             }
-            //if parent node overflows
-            //splitting the parent node
+
+            // Split the parent.
             let mid = entries.len() / 2;
-            //separator to be promoted to the grandparent node
             let promoted = entries[mid].1;
 
-            //construct the 2 internal node
             let left_page = build_internal(&entries[..mid], entries[mid].0);
             let right_page = build_internal(&entries[mid + 1..], rightmost);
 
-            //allocate pages
-            //if parent is root allocate new page else reasign parent page
-            let new_left = if parent_no == self.root {
-                self.pager.allocate_page()?
-            } else {
-                parent_no
-            };
+            let is_root = parent_no == self.root;
+
+            // Reuse the parent page for the left half in all cases.
+            let new_left = parent_no;
             let new_right = self.pager.allocate_page()?;
-            //write the pages
+
             self.pager.write_page(new_left, &left_page)?;
             self.pager.write_page(new_right, &right_page)?;
 
-            //propagate the split upwards
+            if is_root {
+                // The old root page now holds the left half, so the new root
+                // needs a fresh page. Write it directly and update self.root.
+                let new_root_no = self.pager.allocate_page()?;
+                let new_root = build_internal(&[(new_left, promoted)], new_right);
+                self.pager.write_page(new_root_no, &new_root)?;
+                self.root = new_root_no;
+                return Ok(());
+            }
+
+            // Otherwise, propagate the split upward.
             left = new_left;
             right = new_right;
             sep = promoted;

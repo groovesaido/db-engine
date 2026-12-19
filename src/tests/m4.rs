@@ -6,7 +6,8 @@ use crate::{
         helpers::{read_cells, read_internal},
         nodeheader::{NodeHeader, NodeType},
     },
-    pager::{PageNo, Pager},
+    error::Error,
+    pager::{PageNo, Pager, memory::MemoryPager},
     tests::btree::check_page_invariants,
 };
 
@@ -14,7 +15,7 @@ struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
-        self.0 ^= self.0 << 7;
+        self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
@@ -88,5 +89,47 @@ fn walk<P: Pager>(
             }
             walk(t, rightmost, prev, hi, depth + 1, leaves, depths);
         }
+    }
+}
+
+#[test]
+
+fn random_10k_differential() {
+    //initialization
+    let mut pager = MemoryPager::new();
+    let mut t = BTree::create(&mut pager).unwrap();
+    let root = t.root();
+    let mut model: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
+    let mut rng = Rng(0x9E3779B97F4A7C15);
+    let mut n = 0;
+
+    while n < 10_000 {
+        //generate random key
+        let k = rng.next() as i64;
+        //duplicate key check
+        if model.contains_key(&k) {
+            assert!(matches!(t.insert(k, b"x"), Err(Error::DuplicateKey(_))));
+            continue;
+        }
+        //variable sized payload
+        let len = (rng.next() % 300) as usize;
+        let payload = vec![(k & 0xff) as u8; len];
+        //insert
+        t.insert(k, &payload).unwrap();
+        model.insert(k, payload);
+        n += 1;
+
+        //verify payload
+        assert_eq!(t.get(k).unwrap().as_deref(), Some(model[&k].as_slice()));
+
+        //verify logical and structural correctness after 100 insertions
+        if n % 100 == 0 {
+            assert_matches_model(&mut t, &model);
+            check_tree(&mut t);
+        }
+    }
+    //verify every record
+    for (k, v) in &model {
+        assert_eq!(t.get(*k).unwrap().as_deref(), Some(v.as_slice()));
     }
 }
