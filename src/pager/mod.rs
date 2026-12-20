@@ -1,6 +1,7 @@
 use crate::error::*;
+pub mod filepager;
 pub mod freelist;
-pub mod memory;
+pub mod memorypager;
 pub mod metapage;
 pub mod pageheader;
 pub const PAGE_SIZE: usize = 4096; //Size of each page 4KB

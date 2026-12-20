@@ -217,3 +217,22 @@ pub fn read_internal(page: &Page) -> Result<(Vec<(u32, i64)>, u32)> {
     //return (entries,righ_sibling) the node
     Ok((entries, h.right_sibling))
 }
+
+pub struct InternaSplit {
+    pub left: Vec<(u32, i64)>,
+    pub left_rightmost: PageNo,
+    pub promoted: i64,
+    pub right: Vec<(u32, i64)>,
+    pub right_rightmost: PageNo,
+}
+
+pub fn split_internal(entries: &[(u32, i64)], rightmost: PageNo) -> InternaSplit {
+    let mid = entries.len() / 2;
+    InternaSplit {
+        left: entries[..mid].to_vec(),
+        left_rightmost: entries[mid].0,
+        promoted: entries[mid].1,
+        right: entries[mid + 1..].to_vec(),
+        right_rightmost: rightmost,
+    }
+}
