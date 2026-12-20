@@ -7,7 +7,7 @@ use crate::{
         nodeheader::{HEADER_SIZE, NodeHeader, NodeType},
     },
     error::Error,
-    pager::{PAGE_SIZE, Page, PageNo, Pager, memory::MemoryPager},
+    pager::{PAGE_SIZE, Page, PageNo, Pager, memorypager::MemoryPager},
     tests::btree::{check_page_invariants, leaf_capacity},
 };
 

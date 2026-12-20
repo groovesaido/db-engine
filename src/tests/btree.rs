@@ -5,7 +5,7 @@ use crate::{
         nodeheader::{HEADER_SIZE, NodeHeader, NodeType},
     },
     error::Error,
-    pager::{PAGE_SIZE, Page, Pager, memory::MemoryPager},
+    pager::{PAGE_SIZE, Page, Pager, memorypager::MemoryPager},
 };
 pub fn leaf_capacity(payload_len: usize) -> usize {
     (PAGE_SIZE - HEADER_SIZE) / (10 + payload_len + 2)

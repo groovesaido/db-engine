@@ -1,5 +1,5 @@
 /*                                     INTEGRATION TESTING FOR PAGER              */
-use crate::pager::{Page, Pager, memory::MemoryPager};
+use crate::pager::{Page, Pager, memorypager::MemoryPager};
 #[test]
 fn allocate_and_read_page() {
     let mut pager = MemoryPager::new();
