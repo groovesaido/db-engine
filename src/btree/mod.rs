@@ -338,11 +338,12 @@ impl<'a, P: Pager> BTree<'a, P> {
             }
 
             // Split the parent.
-            let mid = entries.len() / 2;
-            let promoted = entries[mid].1;
+            let split = split_internal(&entries, rightmost);
 
-            let left_page = build_internal(&entries[..mid], entries[mid].0);
-            let right_page = build_internal(&entries[mid + 1..], rightmost);
+            let promoted = split.promoted;
+
+            let left_page = build_internal(&split.left, split.left_rightmost);
+            let right_page = build_internal(&split.right, split.right_rightmost);
 
             let is_root = parent_no == self.root;
 
