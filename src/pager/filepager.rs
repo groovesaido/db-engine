@@ -14,7 +14,7 @@ pub struct FilePager {
 }
 
 impl FilePager {
-    fn open(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         //open database file allow read,write,create if doesn't exist and open specified path
         let file = OpenOptions::new()
             .read(true)
@@ -36,18 +36,18 @@ impl FilePager {
             page_count: (len / PAGE_SIZE as u64) as u32,
             free_head: 0,
         };
-        let meta = p.read_at(0).unwrap();
+        //NEW DATABASE, reserving page 0
+        if p.page_count == 0 {
+            p.file.borrow_mut().set_len(PAGE_SIZE as u64).unwrap();
+            p.page_count = 1;
+        }
+        let meta = p.read_at(0)?;
         p.free_head = u32::from_le_bytes(
             meta.as_slice()[FREELIST_HEAD_OFFSET..FREELIST_HEAD_OFFSET + 4]
                 .try_into()
                 .unwrap(),
         );
 
-        //handle new database
-        if p.page_count == 0 {
-            p.file.borrow_mut().set_len(PAGE_SIZE as u64).unwrap();
-            p.page_count = 1;
-        }
         Ok(p)
     }
     fn read_at(&self, no: PageNo) -> Result<&'static Page> {
@@ -131,8 +131,8 @@ impl Pager for FilePager {
         }
         self.write_at(page_no, page)
     }
-    fn read_meta(&self) -> Result<&Page> {
-        self.read_at(0)
+    fn read_meta(&self) -> Result<Page> {
+        self.read_at(0).cloned()
     }
     fn write_meta(&mut self, page: &Page) -> Result<()> {
         let mut p = page.clone();

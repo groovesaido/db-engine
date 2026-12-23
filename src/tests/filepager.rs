@@ -1,0 +1,152 @@
+use std::{env::temp_dir, fs::File};
+
+use tempfile::tempdir;
+
+use crate::{
+    error::Error,
+    pager::{PAGE_SIZE, Page, Pager, filepager::FilePager, memorypager::MemoryPager},
+};
+
+fn page_with(byte: u8) -> Page {
+    let mut p = Page::zeroed();
+    p.as_slice_mut().fill(byte);
+    p
+}
+
+fn contract<P: Pager>(mut p: P) {
+    let base = p.page_count();
+    let a = p.allocate_page().unwrap();
+    let b = p.allocate_page().unwrap();
+    assert_eq!((a, b), (1, 2));
+    assert_eq!(p.page_count(), base + 2);
+
+    //fresh page zeroed
+    assert!(p.read_page(a).unwrap().as_slice().iter().all(|x| *x == 0));
+
+    //write/read round trip pages don't bleend into each other
+    p.write_page(a, &page_with(0xAA)).unwrap();
+    p.write_page(b, &page_with(0xBB)).unwrap();
+    assert!(p.read_page(a).unwrap().as_slice() == page_with(0xAA).as_slice());
+    assert!(p.read_page(b).unwrap().as_slice() == page_with(0xBB).as_slice());
+
+    //meta is separate from ordinary pages
+    let magic = *b"RUSTDB\0\x01";
+    let mut m = Page::zeroed();
+    m.as_slice_mut()[0..8].copy_from_slice(&magic);
+    p.write_meta(&m).unwrap();
+    assert_eq!(&p.read_meta().unwrap().as_slice()[0..8], &magic);
+    assert!(
+        p.read_page(a).unwrap().as_slice() == page_with(0xAA).as_slice(),
+        "read page has different output"
+    );
+
+    //guards
+    assert!(matches!(p.read_page(0), Err(Error::PageOutOfRange(0))));
+    assert!(matches!(
+        p.write_page(0, &page_with(1)),
+        Err(Error::PageOutOfRange(0))
+    ));
+    assert!(matches!(p.read_page(99), Err(Error::PageOutOfRange(99))));
+    assert!(matches!(
+        p.write_page(99, &page_with(1)),
+        Err(Error::PageOutOfRange(99))
+    ));
+    assert!(matches!(p.free_page(0), Err(Error::PageOutOfRange(0))));
+    assert!(matches!(p.free_page(99), Err(Error::PageOutOfRange(99))));
+}
+
+#[test]
+fn memory_pager_contract() {
+    contract(MemoryPager::new());
+}
+
+#[test]
+fn file_pager_contract() {
+    let dir = tempdir().unwrap();
+    contract(FilePager::open(dir.path().join("t.db")).unwrap());
+}
+
+#[test]
+fn allocate_extends_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let mut p = FilePager::open(&path).unwrap();
+    for _ in 0..3 {
+        p.allocate_page().unwrap();
+    }
+    drop(p);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        4 * PAGE_SIZE as u64
+    );
+}
+#[test]
+fn pages_and_meta_survive_reopen() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    {
+        let mut p = FilePager::open(&path).unwrap();
+        let a = p.allocate_page().unwrap();
+        p.write_page(a, &page_with(0xAA)).unwrap();
+        let mut m = Page::zeroed();
+        m.as_slice_mut()[0..4].copy_from_slice(b"TEST");
+        p.write_meta(&m).unwrap();
+    }
+    let p = FilePager::open(&path).unwrap();
+    assert_eq!(p.page_count(), 2);
+    assert!(p.read_page(1).unwrap().as_slice() == page_with(0xAA).as_slice());
+    assert_eq!(&p.read_meta().unwrap().as_slice()[0..4], b"TEST");
+}
+
+#[test]
+fn bad_length_is_rejected_not_panicked() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    std::fs::write(&path, vec![0u8; 200]).unwrap();
+    assert!(matches!(FilePager::open(&path), Err(Error::Corrupt(_))));
+}
+
+fn freelist_behaviour<P: Pager>(mut p: P) {
+    let a = p.allocate_page().unwrap();
+    let b = p.allocate_page().unwrap();
+    let c = p.allocate_page().unwrap();
+    let count = p.page_count();
+
+    p.write_page(b, &page_with(0xEE)).unwrap();
+    p.free_page(b).unwrap();
+    p.free_page(a).unwrap();
+
+    //LIFO reuse
+    assert_eq!(p.allocate_page().unwrap(), a);
+    assert_eq!(p.allocate_page().unwrap(), b);
+    assert_eq!(p.page_count(), count);
+    assert!(p.read_page(b).unwrap().as_slice().iter().all(|x| *x == 0));
+
+    //freelist empty again
+    assert_eq!(p.allocate_page().unwrap(), c + 1)
+}
+
+#[test]
+fn file_freelist() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    freelist_behaviour(FilePager::open(&path).unwrap());
+}
+
+#[test]
+fn file_freelist_survives_reopen() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    {
+        let mut p = FilePager::open(&path).unwrap();
+        let a = p.allocate_page().unwrap();
+        let b = p.allocate_page().unwrap();
+        p.free_page(a).unwrap();
+        p.free_page(b).unwrap();
+    }
+    let mut p = FilePager::open(&path).unwrap();
+    let count = p.page_count();
+    assert_eq!(p.allocate_page().unwrap(), 2);
+    assert_eq!(p.allocate_page().unwrap(), 1);
+    assert_eq!(p.page_count(), count);
+}
