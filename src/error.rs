@@ -9,6 +9,7 @@ pub enum Error {
     KeyNotFound(i64),
     Corrupt(String),
     PayloadTooLarge,
+    AlreadyInitialized,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -22,6 +23,7 @@ impl std::fmt::Display for Error {
             Error::KeyNotFound(n) => write!(f, "Key {} is not found", n),
             Error::Corrupt(n) => write!(f, "{}", n),
             Error::PayloadTooLarge => write!(f, "page is full todo splitting"),
+            Error::AlreadyInitialized => write!(f, "Database is already initialized"),
         }
     }
 }

@@ -7,10 +7,14 @@ pub struct MetaPage {
     pub root: PageNo,
     pub freelist_head: PageNo,
 }
+pub const MAGIC: [u8; 8] = *b"RUSTDB\0\x01";
 impl MetaPage {
     ///create magic array filled with 0 [0;8]
     pub fn magiczeroed() -> [u8; 8] {
         [0; 8]
+    }
+    pub fn is_initialized(buf: &[u8]) -> bool {
+        buf.len() >= 8 && buf[0..8] == MAGIC
     }
     //serialize to bytes
     pub fn write_to(&self, buf: &mut [u8]) {
@@ -20,11 +24,20 @@ impl MetaPage {
         buf[16..20].copy_from_slice(&self.freelist_head.to_le_bytes());
     }
     pub fn read_from(buf: &[u8]) -> Result<Self> {
+        if buf.len() < 20 {
+            return Err(Error::Corrupt("meta page too short".to_string()));
+        }
+        if !Self::is_initialized(buf) {
+            return Err(Error::Corrupt("bad magic:not a database file".to_string()));
+        }
+        let page_size = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let root = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+        let freelist_head = u32::from_le_bytes(buf[16..20].try_into().unwrap());
         Ok(Self {
-            magic: buf[0..8].try_into().unwrap(),
-            page_size: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
-            root: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
-            freelist_head: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+            magic: MAGIC,
+            page_size,
+            root,
+            freelist_head,
         })
     }
 }
