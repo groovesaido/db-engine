@@ -3,6 +3,7 @@ use super::*;
 use crate::error::*;
 
 pub struct MemoryPager {
+    meta: Page,
     pages: Vec<Page>,
     freelist: Vec<PageNo>,
 }
@@ -10,6 +11,7 @@ pub struct MemoryPager {
 impl MemoryPager {
     pub fn new() -> Self {
         Self {
+            meta: Page::zeroed(),
             pages: Vec::new(),
             freelist: Vec::new(),
         }
@@ -70,11 +72,11 @@ impl Pager for MemoryPager {
         self.pages.len() as u32
     }
 
-    fn read_meta(&self) -> Result<&Page> {
-        self.pages.first().ok_or(Error::PageOutOfRange(0))
+    fn read_meta(&self) -> Result<Page> {
+        Ok(self.meta.clone())
     }
     fn write_meta(&mut self, page: &Page) -> Result<()> {
-        self.pages[0] = page.clone();
+        self.meta = page.clone();
         Ok(())
     }
 }

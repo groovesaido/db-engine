@@ -247,7 +247,7 @@ pub trait Pager {
     fn page_count(&self) -> u32;
 
     ///Reads metadata at pageNo == 0
-    fn read_meta(&self) -> Result<&Page>;
+    fn read_meta(&self) -> Result<Page>;
 
     ///writes metadata at PageNo ==0
     fn write_meta(&mut self, page: &Page) -> Result<()>;
