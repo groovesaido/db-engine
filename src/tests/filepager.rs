@@ -1,10 +1,14 @@
-use std::{env::temp_dir, fs::File};
+use std::{collections::BTreeMap, env::temp_dir, fs::File, vec};
 
 use tempfile::tempdir;
 
 use crate::{
+    btree::BTree,
     error::Error,
-    pager::{PAGE_SIZE, Page, Pager, filepager::FilePager, memorypager::MemoryPager},
+    pager::{
+        PAGE_SIZE, Page, Pager, filepager::FilePager, memorypager::MemoryPager, metapage::MetaPage,
+    },
+    tests::m4::{assert_matches_model, check_tree},
 };
 
 fn page_with(byte: u8) -> Page {
@@ -149,4 +153,74 @@ fn file_freelist_survives_reopen() {
     assert_eq!(p.allocate_page().unwrap(), 2);
     assert_eq!(p.allocate_page().unwrap(), 1);
     assert_eq!(p.page_count(), count);
+}
+
+#[test]
+fn btree_survives_reopen() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let mut model = BTreeMap::new();
+    let root;
+    {
+        let mut pager = FilePager::open(&path).unwrap();
+        root = { BTree::create(&mut pager).unwrap().root() };
+        let mut m = Page::zeroed();
+        MetaPage {
+            page_size: PAGE_SIZE as u32,
+            root,
+            freelist_head: 0,
+            magic: b"database".to_owned(),
+        }
+        .write_to(&mut m.as_slice_mut());
+        pager.write_meta(&m).unwrap();
+        let mut t = BTree::open(&mut pager, root);
+        for i in 0..3000i64 {
+            let k = (i * 7919) % 100_003 - 50_000;
+            let payload = vec![(i % 251) as u8; (1 % 200) as usize];
+            t.insert(k, &payload).unwrap();
+            model.insert(k, payload);
+        }
+    }
+    let mut pager = FilePager::open(&path).unwrap();
+    let meta = MetaPage::read_from(pager.read_meta().unwrap().as_slice()).unwrap();
+    assert_eq!(meta.root, root);
+
+    let mut t = BTree::open(&mut pager, meta.root);
+    for (k, v) in &model {
+        assert_eq!(t.get(*k).unwrap().as_deref(), Some(v.as_slice()));
+    }
+    assert_matches_model(&mut t, &model);
+    check_tree(&mut t);
+
+    for k in 100_000..100_500i64 {
+        t.insert(k, b"after").unwrap();
+        model.insert(k, b"after".to_vec());
+    }
+    assert_matches_model(&mut t, &model);
+    check_tree(&mut t);
+}
+
+fn run_sequence<P: Pager>(pager: &mut P, keys: impl Iterator<Item = i64>) {
+    let mut t = BTree::create(pager).unwrap();
+    let root = t.root();
+    let mut model: BTreeMap<i64, Vec<u8>> = BTreeMap::new();
+    for (i, k) in keys.enumerate() {
+        let payload = vec![(i % 251) as u8; 400];
+        t.insert(k, &payload).unwrap();
+        model.insert(k, payload);
+        assert_eq!(t.root(), root);
+        assert!(t.get(k).unwrap().is_some());
+        if (i + 1) % 100 == 0 {
+            assert_matches_model(&mut t, &model);
+        }
+    }
+    check_tree(&mut t);
+    assert_matches_model(&mut t, &model);
+}
+#[test]
+fn ascending_10k_file() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let mut p = FilePager::open(&path).unwrap();
+    run_sequence(&mut p, 0..10_000);
 }

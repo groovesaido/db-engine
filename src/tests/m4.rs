@@ -21,14 +21,14 @@ impl Rng {
     }
 }
 
-fn assert_matches_model<P: Pager>(t: &mut BTree<'_, P>, model: &BTreeMap<i64, Vec<u8>>) {
+pub fn assert_matches_model<P: Pager>(t: &mut BTree<'_, P>, model: &BTreeMap<i64, Vec<u8>>) {
     let got: Vec<_> = t.iter().unwrap().map(|r| r.unwrap()).collect();
     let want: Vec<_> = model.iter().map(|(k, v)| (*k, v.clone())).collect();
     assert_eq!(got.len(), want.len());
     assert!(got == want, "iteration differs from model");
 }
 
-fn check_tree<P: Pager>(t: &mut BTree<'_, P>) -> usize {
+pub fn check_tree<P: Pager>(t: &mut BTree<'_, P>) -> usize {
     let mut leaves = vec![];
     let mut depths = vec![];
     let root = t.root();
