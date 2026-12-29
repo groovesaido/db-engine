@@ -6,7 +6,7 @@ use crate::btree::nodeheader::*;
 use crate::error::*;
 use crate::pager::*;
 
-const MAX_PAYLOAD: usize = PAGE_SIZE / 4;
+pub const MAX_PAYLOAD: usize = PAGE_SIZE / 4;
 const INTERNAL_CAP: usize = if cfg!(test) {
     4
 } else {
