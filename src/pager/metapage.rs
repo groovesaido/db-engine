@@ -1,5 +1,5 @@
 use crate::error::*;
-use crate::pager::{PageNo, Pager};
+use crate::pager::{PAGE_SIZE, PageNo, Pager};
 #[derive(Default)]
 pub struct MetaPage {
     pub magic: [u8; 8],
@@ -31,6 +31,11 @@ impl MetaPage {
             return Err(Error::Corrupt("bad magic:not a database file".to_string()));
         }
         let page_size = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        if page_size as usize != PAGE_SIZE {
+            return Err(Error::Corrupt(format!(
+                "page size mismatch: file {page_size}, expected {PAGE_SIZE}"
+            )));
+        }
         let root = u32::from_le_bytes(buf[12..16].try_into().unwrap());
         let freelist_head = u32::from_le_bytes(buf[16..20].try_into().unwrap());
         Ok(Self {
