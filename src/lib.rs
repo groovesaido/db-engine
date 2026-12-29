@@ -5,3 +5,5 @@ mod pager;
 mod tests;
 
 mod serialization;
+
+mod database;

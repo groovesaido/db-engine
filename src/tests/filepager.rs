@@ -6,7 +6,10 @@ use crate::{
     btree::BTree,
     error::Error,
     pager::{
-        PAGE_SIZE, Page, Pager, filepager::FilePager, memorypager::MemoryPager, metapage::MetaPage,
+        PAGE_SIZE, Page, Pager,
+        filepager::FilePager,
+        memorypager::MemoryPager,
+        metapage::{MAGIC, MetaPage},
     },
     tests::m4::{assert_matches_model, check_tree},
 };
@@ -169,7 +172,7 @@ fn btree_survives_reopen() {
             page_size: PAGE_SIZE as u32,
             root,
             freelist_head: 0,
-            magic: b"database".to_owned(),
+            magic: MAGIC,
         }
         .write_to(&mut m.as_slice_mut());
         pager.write_meta(&m).unwrap();
